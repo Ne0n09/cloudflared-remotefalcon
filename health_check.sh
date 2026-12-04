@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# VERSION=2026.11.5
+# VERSION=2026.12.4.1
 
 #set -euo pipefail
 #set -x
@@ -154,27 +154,27 @@ check_all_containers() {
 # Function to check if container is running using compose 'service' name instead of 'container_name'
 is_container_running() {
   local service="$1"
-  docker compose -f "$COMPOSE_FILE" ps --services --filter "status=running" | grep -q "^$service$"
+  rf_compose ps --services --filter "status=running" | grep -Fxq -- "$service"
 }
 
 echo -e "${BLUE}⚙️ Running health check script...${NC}"
 echo "💤 Sleeping $SLEEP_TIME before running health checks..."
 sleep "$SLEEP_TIME"
 
-for service in "${SERVICES[@]}"; do
-  # Endpoint probes below also retry during application restarts.
-  case "$service" in external-api|ui|plugins-api|viewer|control-panel) continue ;; esac
-  if ! is_container_running "$service"; then
-    echo "❌ $service is NOT running."
-    HEALTHY=false
-  fi
-done
-
 # Check if env file exists, parse it, then check if domain is not yourdomain.com
 # Then run various health checks
 if [[ -f $ENV_FILE ]]; then
   parse_env "$ENV_FILE"
   select_mongo_query_credentials
+
+  for service in "${SERVICES[@]}"; do
+    # Endpoint probes below also retry during application restarts.
+    case "$service" in external-api|ui|plugins-api|viewer|control-panel) continue ;; esac
+    if ! is_container_running "$service"; then
+      echo "❌ $service is NOT running."
+      HEALTHY=false
+    fi
+  done
 
   # Check if DOMAIN is set
   if [[ -z "$DOMAIN" || "$DOMAIN" == "your_domain.com" ]]; then
@@ -467,7 +467,7 @@ check_endpoint() {
     fi
   else
     echo -e "${RED}❌ Error: Some services are NOT running properly!${NC}"
-    echo -e "${YELLOW}⚠️ Check logs with 'docker logs <container_name>' or try 'docker compose -f ""$COMPOSE_FILE"" down' and 'docker compose -f ""$COMPOSE_FILE"" up -d'${NC}"
+    echo -e "${YELLOW}⚠️ Check logs with 'docker logs <container_name>' or try 'docker compose --env-file \"$ENV_FILE\" -f \"$COMPOSE_FILE\" down' and 'docker compose --env-file \"$ENV_FILE\" -f \"$COMPOSE_FILE\" up -d'${NC}"
   fi
 else
     echo -e "${RED}❌ Error: $ENV_FILE file not found.${NC}"

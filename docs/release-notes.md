@@ -1,5 +1,10 @@
 # Release Notes
 
+## 2026.12.4.1
+
+- Health checks now load the Remote Falcon `.env` explicitly when checking which containers are running, including when launched from another directory.
+- Container updates fix existing `.env` files that list MongoDB credentials below the connection URL. The updater backs up the file and keeps the existing credential values. MongoDB setup also puts newly added credentials before the URL so Compose can read them without warnings.
+
 ## 2026.11.16.3
 
 - Release validation is now independent of the installation host's available memory, so the `2026.11.16.2` memory preflight can be installed on a ballooned low-memory VM.

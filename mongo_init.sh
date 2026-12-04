@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# VERSION=2026.10.5
+# VERSION=2026.12.4.1
 
 set -euo pipefail
 
@@ -19,6 +19,7 @@ APPLICATION_SERVICES=(plugins-api control-panel viewer external-api)
 
 check_compose_exists
 check_env_exists
+repair_mongo_env_order
 parse_env
 MONGO_NO_AVX_PIN_ACTIVE=false
 prepare_mongo_cpu_compatibility
@@ -220,6 +221,7 @@ if fresh_mongo_storage; then
   [[ "$app_username_missing" == true ]] && set_env_value MONGO_APP_USERNAME "$MONGO_APP_USERNAME"
   [[ "$app_password_is_default" == true ]] && set_env_value MONGO_APP_PASSWORD "$MONGO_APP_PASSWORD"
   set_env_value MONGO_URI 'mongodb://${MONGO_APP_USERNAME}:${MONGO_APP_PASSWORD}@mongo:27017/remote-falcon?authSource=remote-falcon'
+  repair_mongo_env_order
   parse_env
   rf_compose up -d "$MONGO_CONTAINER"
   wait_for_mongo_root "$MONGO_INITDB_ROOT_USERNAME" "$MONGO_INITDB_ROOT_PASSWORD"
@@ -234,6 +236,7 @@ else
   [[ "$app_username_missing" == true ]] && set_env_value MONGO_APP_USERNAME "$MONGO_APP_USERNAME"
   [[ "$app_password_is_default" == true ]] && set_env_value MONGO_APP_PASSWORD "$MONGO_APP_PASSWORD"
   set_env_value MONGO_URI 'mongodb://${MONGO_APP_USERNAME}:${MONGO_APP_PASSWORD}@mongo:27017/remote-falcon?authSource=remote-falcon'
+  repair_mongo_env_order
   parse_env
 fi
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# VERSION=2026.11.16.2
+# VERSION=2026.12.4.1
 
 # This script will check for and display updates for containers: cloudflared, nginx, mongo, versitygw, plugins-api, control-panel, viewwer, ui, and external-api.
 # ./update_containers.sh all
@@ -937,6 +937,9 @@ check_for_update() {
 
 # Check if the compose file exists
 check_compose_exists
+if [[ "$MODE" != dry-run && ( "$SERVICE_NAME" == all || " ${CONTAINERS[*]} " == *" $SERVICE_NAME "* ) ]]; then
+  repair_mongo_env_order || exit 1
+fi
 # If script is run with 'all', loop through all containers by calling the check_for_update function otherwise just check the specified container
 if [ "$SERVICE_NAME" == "all" ]; then
   echo -e "${BLUE}⚙️ Checking for container updates...${NC}"

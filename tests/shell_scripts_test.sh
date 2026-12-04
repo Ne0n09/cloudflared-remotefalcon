@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# VERSION=2026.11.16.3
+# VERSION=2026.12.4.1
 
 set -u
 
@@ -447,6 +447,9 @@ elif [[ "${MOCK_LEGACY_MINIO:-}" == "true" && "$1" == "inspect" && "$*" == *".Ne
 elif [[ "${MOCK_LEGACY_MINIO:-}" == "true" && "$1" == "inspect" && "$*" == *".NetworkSettings.Networks"* ]]; then
   printf 'legacy-network\n'
 elif [[ "$1" == "compose" && "$*" == *"ps --services"* ]]; then
+  if [[ -n "${MOCK_EXPECT_COMPOSE_ENV_FILE:-}" && "$*" != *" --env-file $MOCK_EXPECT_COMPOSE_ENV_FILE "* ]]; then
+    echo 'WARN[0000] The "MONGO_APP_USERNAME" variable is not set. Defaulting to a blank string.' >&2
+  fi
   printf '%s\n' ${MOCK_RUNNING_SERVICES:-}
 elif [[ "$1" == "inspect" && "$*" == *"{{.Image}}"* ]]; then
   printf '%s\n' "${MOCK_OLD_IMAGE_ID:-}"
@@ -788,6 +791,21 @@ test_health_check_missing_env_fails() {
   fi
 }
 
+test_health_check_passes_compose_env_file() {
+  local ws
+  ws="$(make_workspace)"
+  with_mocks "$ws"
+  (
+    cd "$ws" || exit 1
+    unset MONGO_APP_USERNAME MONGO_APP_PASSWORD
+    export MOCK_EXPECT_COMPOSE_ENV_FILE="$ws/remotefalcon/.env"
+    export MOCK_RUNNING_SERVICES="nginx plugins-api"
+    ./health_check.sh 0s nginx && ./health_check.sh 0s plugins-api
+  ) > "$ws/health-compose.out" 2>&1 || return 1
+  assert_file_not_contains "$ws/health-compose.out" 'MONGO_APP_USERNAME.*variable is not set' || return 1
+  assert_file_contains "$ws/mock-log/commands.log" 'docker compose -f .*/remotefalcon/compose.yaml --env-file .*/remotefalcon/\.env ps --services'
+}
+
 test_targeted_health_check() {
   local ws
   ws="$(make_workspace)"
@@ -953,6 +971,25 @@ test_update_containers_rejects_full_tmp() {
   [[ ! -s "$ws/mock-log/commands.log" ]]
 }
 
+test_update_containers_repairs_mongo_env_order() {
+  local ws env_file backup
+  ws="$(make_workspace)"
+  with_mocks "$ws"
+  env_file="$ws/remotefalcon/.env"
+  cp "$env_file" "$ws/expected.env" || return 1
+  { sed '/^MONGO_APP_\(USERNAME\|PASSWORD\)=/d' "$ws/expected.env"
+    sed -n '/^MONGO_APP_\(USERNAME\|PASSWORD\)=/p' "$ws/expected.env"
+  } > "$env_file"
+  cp "$env_file" "$ws/before.env" || return 1
+
+  (cd "$ws" && ./update_containers.sh external-api dry-run) > "$ws/dry-run.out" 2>&1 || return 1
+  cmp "$ws/before.env" "$env_file" || return 1
+  (cd "$ws" && ./update_containers.sh external-api interactive < /dev/null) > "$ws/update.out" 2>&1 || return 1
+  cmp "$ws/expected.env" "$env_file" || return 1
+  backup=$(find "$ws/remotefalcon-backups" -name '.env.before-mongo-order.*' -print -quit)
+  [[ -n "$backup" ]] && cmp "$ws/before.env" "$backup"
+}
+
 test_infrastructure_updates_pull_published_images() {
   local ws
   ws="$(make_workspace)"
@@ -1111,14 +1148,15 @@ test_mongo_init_rotates_defaults_and_creates_app_user() {
   export MOCK_RUNNING_SERVICES="mongo plugins-api control-panel viewer external-api"
   sed -i 's/^MONGO_INITDB_ROOT_USERNAME=.*/MONGO_INITDB_ROOT_USERNAME=root/' "$ws/remotefalcon/.env"
   sed -i 's/^MONGO_INITDB_ROOT_PASSWORD=.*/MONGO_INITDB_ROOT_PASSWORD=root/' "$ws/remotefalcon/.env"
-  sed -i 's/^MONGO_APP_USERNAME=.*/MONGO_APP_USERNAME=remotefalcon/' "$ws/remotefalcon/.env"
-  sed -i 's/^MONGO_APP_PASSWORD=.*/MONGO_APP_PASSWORD=change-me/' "$ws/remotefalcon/.env"
+  sed -i '/^MONGO_APP_\(USERNAME\|PASSWORD\)=/d' "$ws/remotefalcon/.env"
 
   (cd "$ws" && ./mongo_init.sh) || return 1
 
   assert_file_not_contains "$ws/remotefalcon/.env" '^MONGO_INITDB_ROOT_PASSWORD=root$' || return 1
   assert_file_not_contains "$ws/remotefalcon/.env" '^MONGO_APP_PASSWORD=change-me$' || return 1
   assert_file_contains "$ws/remotefalcon/.env" '^MONGO_APP_USERNAME=remotefalcon$' || return 1
+  awk '/^MONGO_APP_USERNAME=./ { user=1 } /^MONGO_APP_PASSWORD=./ { password=1 }
+       /^MONGO_URI=/ { exit !(user && password) }' "$ws/remotefalcon/.env" || return 1
   assert_file_contains "$ws/remotefalcon/.env" '^MONGO_URI=mongodb://\$\{MONGO_APP_USERNAME\}:\$\{MONGO_APP_PASSWORD\}@mongo:27017/remote-falcon\?authSource=remote-falcon$' || return 1
   assert_file_contains "$ws/mock-log/commands.log" 'RF_MONGO_APP_USERNAME=remotefalcon' || return 1
   assert_file_contains "$ws/mock-log/commands.log" 'RF_MONGO_NEW_ROOT_PASSWORD=' || return 1
@@ -2493,7 +2531,10 @@ test_release_updater_merges_live_config() {
 DOMAIN=existing.example.com
 MONGO_INITDB_ROOT_USERNAME=existing-user
 MONGO_INITDB_ROOT_PASSWORD=existing-password
+MONGO_URI=mongodb://${MONGO_APP_USERNAME}:${MONGO_APP_PASSWORD}@mongo:27017/remote-falcon?authSource=remote-falcon
 CUSTOM_SETTING=preserved
+MONGO_APP_USERNAME=existing-app
+MONGO_APP_PASSWORD=existing-app-password
 ENV
   printf 'VERSITYGW_PATH=/home/versitygw-volume   \n' >> "$target/remotefalcon/.env"
   cat > "$target/remotefalcon/compose.yaml" <<'COMPOSE'
@@ -2515,6 +2556,10 @@ COMPOSE
   assert_file_contains "$target/remotefalcon/.env" '^DOMAIN=existing\.example\.com$'
   assert_file_contains "$target/remotefalcon/.env" '^MONGO_INITDB_ROOT_USERNAME=existing-user$'
   assert_file_contains "$target/remotefalcon/.env" '^MONGO_INITDB_ROOT_PASSWORD=existing-password$'
+  awk '/^MONGO_APP_USERNAME=existing-app$/ { user=1 }
+       /^MONGO_APP_PASSWORD=existing-app-password$/ { password=1 }
+       /^MONGO_URI=/ { uri=1; ordered=(user && password) }
+       END { exit !(uri && ordered) }' "$target/remotefalcon/.env" || return 1
   assert_file_contains "$target/remotefalcon/.env" '^CUSTOM_SETTING=preserved$'
   assert_file_contains "$target/remotefalcon/.env" '^VERSITYGW_PATH=/home/versitygw-volume$'
   assert_file_not_contains "$ROOT_DIR/remotefalcon/.env.example" '^VERSITYGW_PATH=.*[[:space:]]+$'
@@ -2605,6 +2650,7 @@ run_test "run_workflow.sh rejects invalid service arguments" test_run_workflow_i
 run_test "run_workflow.sh restores a failed deployment" test_run_workflow_rolls_back_failed_deploy
 run_test "shared_functions.sh hides secrets in output" test_print_env_redacts_secrets
 run_test "health_check.sh fails without .env" test_health_check_missing_env_fails
+run_test "health_check.sh supplies the Compose .env file" test_health_check_passes_compose_env_file
 run_test "health_check.sh ignores stale log errors" test_health_check_uses_recent_logs
 run_test "health_check.sh diagnoses an unknown VersityGW access key" test_health_check_detects_unknown_s3_access_key
 run_test "targeted health checks isolate the selected service" test_targeted_health_check
@@ -2612,6 +2658,7 @@ run_test "Quarkus runtime migration is targeted and idempotent" test_quarkus_env
 run_test "control-panel runtime migration is targeted and idempotent" test_control_panel_environment_migration
 run_test "image upgrades check only their service and roll back on HTTP failure" test_update_targeted_health_and_rollback
 run_test "update_containers.sh supports mocked dry-run checks" test_update_containers_dry_run
+run_test "update_containers.sh repairs Mongo credential order on existing installs" test_update_containers_repairs_mongo_env_order
 run_test "update_containers.sh rejects a full /tmp before container checks" test_update_containers_rejects_full_tmp
 run_test "infrastructure updates pull published images without local builds" test_infrastructure_updates_pull_published_images
 run_test "local UI builds require enough guest-visible memory" test_ui_build_memory_uses_guest_visible_total

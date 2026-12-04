@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# SHARED_FUNCTIONS_VERSION=2026.11.16.2
+# SHARED_FUNCTIONS_VERSION=2026.12.4.1
 
 # ========== START Shared Config ==========
 # Configuration variables that are re-used across multiple scripts
@@ -121,6 +121,41 @@ select_mongo_query_credentials() {
     MONGO_QUERY_PASSWORD="$MONGO_INITDB_ROOT_PASSWORD"
     MONGO_QUERY_AUTH_DATABASE="admin"
   fi
+}
+
+# Compose expands .env values in file order. Move only credential definitions
+# that occur after MONGO_URI and preserve the literal values.
+repair_mongo_env_order() {
+  local candidate backup status=0
+  candidate=$(mktemp "${ENV_FILE}.mongo-order.XXXXXX") || return 1
+  awk '
+    { lines[NR]=$0 }
+    /^MONGO_URI=/ && !uri { uri=NR }
+    /^MONGO_APP_(USERNAME|PASSWORD)=/ && uri { late[++count]=NR; moved[NR]=1 }
+    END {
+      if (!count) exit 3
+      for (i=1; i<=NR; i++) {
+        if (i == uri)
+          for (j=1; j<=count; j++) print lines[late[j]]
+        if (!(i in moved)) print lines[i]
+      }
+    }
+  ' "$ENV_FILE" > "$candidate" || status=$?
+  if (( status != 0 )); then
+    rm -f -- "$candidate"
+    # awk exits with 3 when there are no misplaced definitions.
+    [[ "$status" == 3 ]]
+    return
+  fi
+
+  if ! mkdir -m 700 -p "$BACKUP_DIR" ||
+     ! backup=$(mktemp "$BACKUP_DIR/.env.before-mongo-order.XXXXXX") ||
+     ! cp -- "$ENV_FILE" "$backup" ||
+     ! mv -f -- "$candidate" "$ENV_FILE"; then
+    rm -f -- "$candidate"
+    return 1
+  fi
+  printf 'Reordered MongoDB credentials in %s. Backup: %s\n' "$ENV_FILE" "$backup"
 }
 
 # Backup the existing .env/compose.yaml file in case roll-back is needed
