@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# VERSION=2026.12.8.1
+# VERSION=2026.12.8.2
 
 #set -euo pipefail
 
@@ -1655,9 +1655,19 @@ apply_posthog_ui_rebuild() {
     return 2
   fi
 
+  local image_refs image_ref
+  image_refs=$(rf_compose config --format json | jq -er '.services | .ui.image, .nginx.image') || return 1
+  while IFS= read -r image_ref; do
+    if [[ "$image_ref" != *@sha256:* &&
+          ( "${image_ref##*/}" != *:* || "$image_ref" == *:latest ) ]]; then
+      echo "The PostHog rebuild requires pinned UI and Nginx images. Restore the previous Compose image pins and UI build revision from your backup, then rerun configure-rf.sh --rebuild-ui." >&2
+      return 1
+    fi
+  done <<< "$image_refs"
+
   rf_compose config -q &&
     check_ui_build_memory &&
-    rf_compose run --rm --no-deps nginx nginx -t &&
+    rf_compose run --rm --no-deps --pull never nginx nginx -t &&
     rf_compose build ui &&
     rf_compose up -d --no-deps --force-recreate --no-build --pull never ui nginx || return 1
   echo "PostHog relay applied. UI and Nginx have been recreated."

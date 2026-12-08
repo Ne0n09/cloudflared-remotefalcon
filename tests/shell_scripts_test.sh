@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# VERSION=2026.12.8.1
+# VERSION=2026.12.8.2
 
 set -u
 
@@ -331,7 +331,10 @@ case "$filter" in
     printf '%s\n' "$input"
     ;;
   '.services.ui.image')
-    echo "$input" | sed -n 's/.*"image":"\([^"]*\)".*/\1/p'
+    printf '%s\n' "${MOCK_UI_IMAGE_REF:-ui:057e444}"
+    ;;
+  '.services | .ui.image, .nginx.image')
+    printf '%s\n' "${MOCK_UI_IMAGE_REF:-ui:057e444}" "${MOCK_NGINX_IMAGE_REF:-nginx:1.31.10}"
     ;;
   '.sha // empty')
     echo "$input" | sed -n 's/.*"sha":"\([^"]*\)".*/\1/p'
@@ -447,8 +450,8 @@ if [[ "${MOCK_COMPOSE_CONFIG_FAIL:-}" == "true" && "$1" == "compose" && "$*" == 
 elif [[ "$1" == "compose" && "$*" == *" ps -q ui" && "${MOCK_UI_RUNNING:-}" == "true" ]]; then
   printf 'running-ui-id\n'
 elif [[ "$1" == "compose" && "$*" == *" config --format json" && "${MOCK_UI_RUNNING:-}" == "true" ]]; then
-  printf '%s\n' '{"services":{"ui":{"image":"ui:latest"}}}'
-elif [[ "$1 $2" == "image inspect" && "${MOCK_UI_RUNNING:-}" == "true" && "${@: -1}" == "ui:latest" ]]; then
+  printf '%s\n' '{"services":{"ui":{"image":"ui:057e444"},"nginx":{"image":"nginx:1.31.10"}}}'
+elif [[ "$1 $2" == "image inspect" && "${MOCK_UI_RUNNING:-}" == "true" && "${@: -1}" == "ui:057e444" ]]; then
   printf 'sha256:rebuilt-ui\n'
 elif [[ "$1" == "inspect" && "${@: -1}" == "running-ui-id" ]]; then
   printf '%s\n' "${MOCK_RUNNING_UI_IMAGE:-sha256:old-ui}"
@@ -1442,6 +1445,7 @@ test_configure_existing_posthog_rebuild() {
     export MOCK_UI_RUNNING=true RF_UI_BUILD_MEMORY_KIB_OVERRIDE=4194304
     cd "$ws" || exit 1
     printf 'USER_JWT_KEY=%032d\nAUTO_VALIDATE_EMAIL=true\nSEQUENCE_LIMIT=5\n' 1 >> remotefalcon/.env
+    sed -i 's/image: ui:latest/image: ui:057e444/; s/image: nginx:latest/image: nginx:1.31.10/' remotefalcon/compose.yaml
     cp remotefalcon/.env env.before
     cp remotefalcon/compose.yaml compose.before
 
@@ -1449,6 +1453,11 @@ test_configure_existing_posthog_rebuild() {
     grep -Fq 'Plan: rebuild UI for the PostHog relay' plan.out || exit 1
     printf 'n\n' | ./configure-rf.sh --rebuild-ui --ui plain > decline.out 2>&1 || exit 1
     grep -Fq 'PostHog relay rebuild skipped' decline.out || exit 1
+    if MOCK_NGINX_IMAGE_REF=nginx:latest ./configure-rf.sh --rebuild-ui --yes > unpinned.out 2>&1; then
+      exit 1
+    fi
+    grep -Fq 'requires pinned UI and Nginx images' unpinned.out || exit 1
+    assert_file_not_contains mock-log/commands.log ' build ui$| nginx nginx -t$' || exit 1
     if printf 'y\n' | MOCK_UI_BUILD_FAIL=true ./configure-rf.sh --ui plain > fail.out 2>&1; then
       exit 1
     fi
@@ -1463,7 +1472,7 @@ test_configure_existing_posthog_rebuild() {
     printf 'y\n' | ./configure-rf.sh --ui plain > retry.out 2>&1 || exit 1
     grep -Fq 'PostHog relay applied' retry.out || exit 1
     cmp env.before remotefalcon/.env || exit 1
-    assert_file_contains mock-log/commands.log 'docker image inspect .*ui:latest$' || exit 1
+    assert_file_contains mock-log/commands.log 'docker image inspect .*ui:057e444$' || exit 1
     assert_file_contains mock-log/commands.log ' up -d --no-deps --force-recreate --no-build --pull never ui nginx$' || exit 1
 
     printf 'n\nn\nn\n' | MOCK_RUNNING_UI_IMAGE=sha256:rebuilt-ui ./configure-rf.sh --ui plain > current.out 2>&1 || exit 1
@@ -2652,7 +2661,7 @@ test_remote_deploy_checks_built_services_before_full_stack() {
 }
 
 test_release_updater_merges_live_config() {
-  local ws target
+  local ws target mode="${1:-update}"
   ws="$(make_workspace)"
   with_mocks "$ws"
   target="$(mktemp -d "$TEST_TMP/update-target.XXXXXX")"
@@ -2675,6 +2684,8 @@ services:
     image: mongo:4.4.29
   plugins-api:
     image: ghcr.io/example/plugins-api:abc1234
+  nginx:
+    image: nginx:1.31.10
   ui:
     build:
       context: https://github.com/Remote-Falcon/remote-falcon-platform.git#057e44426462af5e20d82fd0a987cfe0902d0dcf:apps/ui
@@ -2686,7 +2697,7 @@ COMPOSE
   printf '#!/bin/bash\n' > "$target/revert.sh"
 
   RF_SKIP_UPDATE_TESTS=true bash "$ROOT_DIR/update_scripts.sh" \
-    --install-from "$ROOT_DIR" --target "$target" --mode update || return 1
+    --install-from "$ROOT_DIR" --target "$target" --mode "$mode" || return 1
 
   [[ "$(cat "$target/VERSION")" == "$(cat "$ROOT_DIR/VERSION")" ]] || return 1
   assert_file_contains "$target/remotefalcon/.env" '^DOMAIN=existing\.example\.com$'
@@ -2705,6 +2716,8 @@ COMPOSE
   [[ -f "$target/.rf-platform-rebuild-required" ]] || return 1
   assert_file_contains "$target/remotefalcon/compose.yaml" '^    image: mongo:4\.4\.29$'
   assert_file_contains "$target/remotefalcon/compose.yaml" '^    image: ghcr\.io/example/plugins-api:abc1234$'
+  assert_file_contains "$target/remotefalcon/compose.yaml" '^    image: nginx:1\.31\.10$' || return 1
+  assert_file_contains "$target/remotefalcon/compose.yaml" '^    image: ui:057e444$' || return 1
   assert_file_contains "$target/remotefalcon/compose.yaml" '^      context: https://github\.com/Remote-Falcon/remote-falcon-platform\.git#057e44426462af5e20d82fd0a987cfe0902d0dcf:apps/ui$'
   assert_file_contains "$target/remotefalcon/compose.yaml" 'QUARKUS_MONGODB_CONNECTION_STRING='
   cmp "$target/remotefalcon/default.conf" "$ROOT_DIR/remotefalcon/default.conf" || return 1
@@ -2859,6 +2872,7 @@ run_test "PostHog relay separates assets and ingest while preserving visitor IP"
 run_test "PostHog UI source context is managed only when analytics is enabled" test_posthog_ui_source_context_is_managed_only_when_enabled
 run_test "remote deployments validate built services before the full stack" test_remote_deploy_checks_built_services_before_full_stack
 run_test "release updater merges live values into current configuration" test_release_updater_merges_live_config
+run_test "installer preserves image pins when pointed at an existing installation" test_release_updater_merges_live_config install
 run_test "release updater leaves live configuration unchanged after validation failure" test_release_updater_rejects_invalid_config
 run_test "release updater skips matching versions unless forced" test_release_updater_skips_matching_version_unless_forced
 

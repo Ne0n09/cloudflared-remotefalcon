@@ -1,3 +1,5 @@
+<!-- VERSION=2026.12.8.2 -->
+
 ## Updating Remote Falcon images
 
 Run the [update_containers](about/scripts.md#update_containerssh) script:
@@ -65,6 +67,8 @@ Public releases can be checked and installed without a GitHub account:
 ```
 
 The updater always displays the currently installed version and the downloaded release version. If they match, it exits without changing files. To deliberately reinstall the same release and restore its managed files, run `./update_scripts.sh --force`.
+
+For a PostHog relay rebuild on an existing installation, use `./update_scripts.sh` from your installation root, then run `./configure-rf.sh --rebuild-ui`. If Compose has reverted to `latest`, recover the pre-update Compose file from `remotefalcon-backups/scripts-*` and reinstall the templates with `./update_scripts.sh --force` before rebuilding. The updater carries the recovered image pins and full platform commit into the updated Compose file.
 
 The updater downloads `cloudflared-remotefalcon.tar.gz` and `SHA256SUMS` from the latest GitHub Release, verifies the archive, runs shell syntax checks and the test suite, and backs up installed scripts and configuration before replacing them.
 

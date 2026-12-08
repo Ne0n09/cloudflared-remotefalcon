@@ -1,5 +1,10 @@
 # Release Notes
 
+## 2026.12.8.2
+
+- Running the installer over an existing installation now preserves its Compose image tags and pinned Remote Falcon build revision.
+- The PostHog relay rebuild stops if UI or Nginx is unpinned. The update guide explains how to recover the previous pins from a backup if Compose was reset to `latest`.
+
 ## 2026.12.8.1
 
 - Configure a PostHog project token and US or EU ingestion host to send viewer analytics through your own Remote Falcon domain. The setup script rebuilds the UI for the relay, and Nginx forwards the visitor IP supplied by Cloudflare Tunnel.

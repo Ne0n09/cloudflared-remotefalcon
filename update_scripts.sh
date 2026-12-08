@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# VERSION=2026.12.8.1
+# VERSION=2026.12.8.2
 
 set -euo pipefail
 
@@ -38,6 +38,10 @@ fi
 
 source_dir="$(cd "$INSTALL_FROM" && pwd)"
 target_dir="$(mkdir -p "$TARGET_DIR" && cd "$TARGET_DIR" && pwd)"
+if [[ "$MODE" == "install" && -f "$target_dir/remotefalcon/compose.yaml" ]]; then
+  echo "Existing Compose configuration detected. Updating templates while preserving image pins."
+  MODE="update"
+fi
 new_version=$(tr -d '\r\n' < "$source_dir/VERSION")
 current_version="none"
 [[ -f "$target_dir/VERSION" ]] && current_version=$(tr -d '\r\n' < "$target_dir/VERSION")
