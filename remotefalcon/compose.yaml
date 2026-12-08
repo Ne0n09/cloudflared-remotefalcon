@@ -1,4 +1,4 @@
-# COMPOSE_VERSION=2026.11.5
+# COMPOSE_VERSION=2026.12.8.1
 # If no ports are published via ports: - "port:port" this will isolate the container and does not map it to any host port
 # plugins-api port 8083 is published which allows for direct LAN access from the plugin to avoid traversing the internet
 # Configure the plugin for local access with: http://ip.address.of.remote.falcon:8083/remote-falcon-plugins-api instead of yourdomain.com
@@ -20,6 +20,7 @@ services:
     environment:
       - YOUR_DOMAIN=${DOMAIN}
       - YOUR_IMAGES_S3_BUCKET=${IMAGES_S3_BUCKET}
+      - YOUR_POSTHOG_HOST=${PUBLIC_POSTHOG_HOST:-https://us.i.posthog.com}
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: cloudflared

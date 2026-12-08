@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# VERSION=2026.10.5
+# VERSION=2026.12.8.1
 
 set -euo pipefail
 
@@ -130,7 +130,7 @@ merge_compose_configuration() {
   fi
 
   # Use the new Compose structure while retaining every existing service image
-  # reference, including CPU-compatible MongoDB pins and RF commit tags.
+  # reference and upstream build context pinned to a full platform commit.
   awk '
     function service_name(line, value) {
       value=line
@@ -145,11 +145,22 @@ merge_compose_configuration() {
         sub(/^    image:[[:space:]]*/, "", value)
         images[service]=value
       }
+      if ($0 ~ /^      context:[[:space:]]+/) {
+        value=$0
+        sub(/^      context:[[:space:]]+/, "", value)
+        if (value ~ /^https:\/\/github\.com\/Remote-Falcon\/remote-falcon-platform\.git#[a-f0-9]{40}(:apps\/ui)?$/ ||
+            (service == "ui" && value ~ /^\.\/\.posthog-ui-source\/[a-f0-9]{40}\/apps\/ui$/))
+          contexts[service]=value
+      }
       next
     }
     $0 ~ /^  [A-Za-z0-9_-]+:/ { service=service_name($0) }
     service in images && $0 ~ /^    image:[[:space:]]*/ {
       print "    image: " images[service]
+      next
+    }
+    service in contexts && $0 ~ /^      context:[[:space:]]+/ {
+      print "      context: " contexts[service]
       next
     }
     { print }

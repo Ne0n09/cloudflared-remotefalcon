@@ -1,12 +1,12 @@
 #!/bin/bash
 
-# VERSION=2026.11.16.2
+# VERSION=2026.12.8.1
 
 #set -euo pipefail
 
 # ./configure-rf.sh [-y|--non-interactive] [--yes] [--ui auto|plain|tui]
 #                   [--plan|--validate-only] [--docker-mode group|rootless|manual]
-#                   [--set KEY=VALUE ...]
+#                   [--rebuild-ui] [--set KEY=VALUE ...]
 
 # Preserve the original single-file installation command. A standalone copy of
 # configure-rf.sh bootstraps the latest checksummed public release, then starts
@@ -32,6 +32,7 @@ UI_MODE="${RF_CONFIGURE_UI:-auto}"
 PLAN_ONLY=false
 VALIDATE_ONLY=false
 ROTATE_JWT=false
+REBUILD_UI=false
 MAIN_PID="$$"
 TUI_PROMPT_TITLE="Remote Falcon Configuration"
 
@@ -81,6 +82,10 @@ while [[ $# -gt 0 ]]; do
       ROTATE_JWT=true
       shift
       ;;
+    --rebuild-ui)
+      REBUILD_UI=true
+      shift
+      ;;
     --docker-mode)
       if [[ -z "${2-}" ]]; then
         echo "Error: --docker-mode requires group, rootless, or manual" >&2
@@ -125,6 +130,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --plan, --dry-run         Review changes/actions without applying them"
       echo "  --validate-only           Validate the current .env and exit"
       echo "  --rotate-jwt              Explicitly rotate the control-panel JWT signing key"
+      echo "  --rebuild-ui              Apply the PostHog relay using the existing .env"
       echo "  --docker-mode MODE        Docker access: group (default), rootless, or manual"
       echo "  --set KEY=VALUE           Set configuration override for config questions(can be used multiple times)"
       echo "  -h, --help                Show this help message"
@@ -137,6 +143,12 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$REBUILD_UI" == "true" ]] &&
+   { [[ "$VALIDATE_ONLY" == "true" || "$ROTATE_JWT" == "true" ]] || (( ${#OVERRIDES[@]} > 0 )); }; then
+  echo "Error: --rebuild-ui uses the existing .env and cannot be combined with --validate-only, --rotate-jwt, or --set." >&2
+  exit 2
+fi
 
 case "$UI_MODE" in
   auto|plain|tui) ;;
@@ -225,6 +237,7 @@ register_config_field PROTOMAPS_API_KEY maps "Protomaps API key" true true
 register_config_field MAP_STYLE_LIGHT maps "Light map style" false true
 register_config_field MAP_STYLE_DARK maps "Dark map style" false true
 register_config_field PUBLIC_POSTHOG_KEY analytics "PostHog project key" true true
+register_config_field PUBLIC_POSTHOG_HOST analytics "PostHog Cloud host" false false
 register_config_field POSTHOG_CLI_API_KEY analytics "PostHog CLI key" true true
 register_config_field GA_TRACKING_ID analytics "Google Analytics ID" false true
 register_config_field MIXPANEL_KEY analytics "Mixpanel key" true true
@@ -902,7 +915,7 @@ write_env_atomically() {
 update_env() {
   pending_changes=false # This is to track if any .env values would change
   pending_arg_changes=false # This is to track if any BUILD args would change
-  local review_details="" old_display new_display
+  local review_details="" old_display new_display posthog_source_rebuild=false
 
   # Declare NEW variables to check against existing .env values to detect if anything changed
   declare -A new_env_vars=(
@@ -921,6 +934,7 @@ update_env() {
     ["MAP_STYLE_LIGHT"]="$MAP_STYLE_LIGHT"
     ["MAP_STYLE_DARK"]="$MAP_STYLE_DARK"
     ["PUBLIC_POSTHOG_KEY"]="$PUBLIC_POSTHOG_KEY"
+    ["PUBLIC_POSTHOG_HOST"]="$PUBLIC_POSTHOG_HOST"
     ["POSTHOG_CLI_API_KEY"]="$POSTHOG_CLI_API_KEY"
     ["GA_TRACKING_ID"]="$GA_TRACKING_ID"
     ["MIXPANEL_KEY"]="$MIXPANEL_KEY"
@@ -980,6 +994,14 @@ update_env() {
     done
   fi
 
+  # A user may enable or disable PostHog by editing .env before running this
+  # script. Detect the UI source transition even when no env value changed
+  # during the current configuration session.
+  if posthog_ui_source_transition_needed; then
+    pending_arg_changes=true
+    posthog_source_rebuild=true
+  fi
+
   # A template with `latest` application tags is a fresh install and still
   # needs an image build even when the copied .env values are unchanged.
   if [ "$pending_changes" = false ] && [ "$pending_arg_changes" = false ] &&
@@ -1013,6 +1035,10 @@ update_env() {
         review_details+="  - ${CONFIG_LABEL[$key]:-$key}: [not present] -> $new_display"$'\n'
       fi
     done
+    if [[ "$posthog_source_rebuild" == "true" ]]; then
+      [[ "$UI_MODE" == "tui" ]] || echo -e "${BLUE}🔸 PostHog relay UI source${NC}: ${GREEN}prepare the current platform ref and rebuild UI${NC}"
+      review_details+="  - PostHog relay UI source: prepare the current platform ref and rebuild UI [rebuild]"$'\n'
+    fi
     [[ "$UI_MODE" == "tui" ]] || echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 
     if [ "$pending_arg_changes" = true ]; then
@@ -1020,6 +1046,9 @@ update_env() {
       if ! tag_has_latest && [[ "$UI_MODE" != "tui" ]]; then
         echo -e "${YELLOW}⚠️ The following build arguments have changed. Remote Falcon container images will need to be (re)built for the changes to take effect:${NC}"
         echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+        if [[ "$posthog_source_rebuild" == "true" ]]; then
+          echo -e "${RED}🔧 PostHog relay UI source${NC}=${YELLOW}rebuild required${NC}"
+        fi
         for key in "${original_keys[@]}"; do
           if [[ -v new_build_args[$key] ]]; then
             current_val=$(grep -E "^${key}=" "$ENV_FILE" | cut -d'=' -f2-)
@@ -1034,7 +1063,7 @@ update_env() {
   fi
 
   # Cloudflare supplies the tunnel token during the approved apply phase.
-  vars_to_validate=(DOMAIN AUTO_VALIDATE_EMAIL HOSTNAME_PARTS SEQUENCE_LIMIT SWAP_CP VIEWER_PAGE_SUBDOMAIN DOCKERFILE)
+  vars_to_validate=(DOMAIN AUTO_VALIDATE_EMAIL HOSTNAME_PARTS SEQUENCE_LIMIT SWAP_CP VIEWER_PAGE_SUBDOMAIN DOCKERFILE PUBLIC_POSTHOG_HOST)
   [[ "$PENDING_CLOUDFLARE_SETUP" == "false" ]] && vars_to_validate=(TUNNEL_TOKEN "${vars_to_validate[@]}")
   [[ "$UI_MODE" == "tui" ]] || echo -e "${CYAN}🔍 Validating variables: ${vars_to_validate[*]}${NC}"
 
@@ -1164,6 +1193,20 @@ validate_variables() {
         if [[ -n "$test_value" ]] && [[ ! "$test_value" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$test_value" =~ ^gh[pousr]_[A-Za-z0-9_]{36,255}$ ]]; then
           echo -e "${RED}❌ GitHub Personal Access Token is not in the correct format (current: '${test_value:-empty}').${NC}" >&2
           valid=false
+        fi
+        ;;
+      PUBLIC_POSTHOG_HOST)
+        if [[ -n "${PUBLIC_POSTHOG_KEY:-}" && -z "$test_value" ]]; then
+          echo -e "${RED}❌ PUBLIC_POSTHOG_HOST is required when PUBLIC_POSTHOG_KEY is configured.${NC}" >&2
+          valid=false
+        elif [[ -n "$test_value" ]]; then
+          case "$test_value" in
+            https://us.i.posthog.com|us.i.posthog.com|https://eu.i.posthog.com|eu.i.posthog.com) ;;
+            *)
+              echo -e "${RED}❌ PUBLIC_POSTHOG_HOST must be the US or EU PostHog Cloud ingestion host.${NC}" >&2
+              valid=false
+              ;;
+          esac
         fi
         ;;
       USER_JWT_KEY)
@@ -1541,6 +1584,9 @@ if [ -f .env ]; then
   echo "✔  Found existing .env at $ENV_FILE."
   # Display versions of existing files and prompt to update if out of date
   echo "🔍 Parsing current .env variables:"
+elif [[ "$REBUILD_UI" == "true" ]]; then
+  echo "An existing remotefalcon/.env is required for --rebuild-ui." >&2
+  exit 1
 elif [[ "$READ_ONLY_MODE" == "true" && -f .env.example ]]; then
   ENV_FILE="$WORKING_DIR/.env.example"
   echo "🔍 No .env exists; reviewing the local .env.example without creating files:"
@@ -1564,7 +1610,7 @@ else
 fi
 
 if [[ "$VALIDATE_ONLY" == "true" ]]; then
-  vars_to_validate=(TUNNEL_TOKEN DOMAIN AUTO_VALIDATE_EMAIL HOSTNAME_PARTS SEQUENCE_LIMIT SWAP_CP VIEWER_PAGE_SUBDOMAIN DOCKERFILE USER_JWT_KEY)
+  vars_to_validate=(TUNNEL_TOKEN DOMAIN AUTO_VALIDATE_EMAIL HOSTNAME_PARTS SEQUENCE_LIMIT SWAP_CP VIEWER_PAGE_SUBDOMAIN DOCKERFILE USER_JWT_KEY PUBLIC_POSTHOG_HOST)
   echo -e "${CYAN}🔍 Validating current configuration without applying changes...${NC}"
   validate_variables "${vars_to_validate[@]}" || exit 1
   duplicate_keys=$(awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/{count[$1]++} END{for (key in count) if (count[key] > 1) print key}' "$ENV_FILE")
@@ -1583,6 +1629,72 @@ if [[ "$VALIDATE_ONLY" == "true" ]]; then
   fi
   echo -e "${GREEN}✅ Current Remote Falcon configuration is valid.${NC}"
   exit 0
+fi
+
+apply_posthog_ui_rebuild() {
+  validate_posthog_relay_config || return 1
+  if ! posthog_relay_enabled; then
+    echo "Set PUBLIC_POSTHOG_KEY and PUBLIC_POSTHOG_HOST in remotefalcon/.env before rebuilding for the relay." >&2
+    return 1
+  fi
+  if ! grep -Fq 'YOUR_POSTHOG_HOST=' "$COMPOSE_FILE" ||
+     ! grep -Fq 'location ^~ /rf-relay/' "${NGINX_CONF:-./default.conf}"; then
+    echo "Install the updated Compose and Nginx templates with update_scripts.sh before rebuilding for the relay." >&2
+    return 1
+  fi
+
+  if [[ "$PLAN_ONLY" == "true" ]]; then
+    echo "Plan: rebuild UI for the PostHog relay and recreate UI and Nginx using the existing .env."
+    return 0
+  fi
+
+  local TUI_PROMPT_TITLE="Apply PostHog relay"
+  if [[ "$ASSUME_YES" != "true" ]] &&
+     [[ ! "$(get_input "Rebuild UI for the PostHog relay and restart UI and Nginx? (y/n)" "n")" =~ ^[Yy]$ ]]; then
+    echo "PostHog relay rebuild skipped."
+    return 2
+  fi
+
+  rf_compose config -q &&
+    check_ui_build_memory &&
+    rf_compose run --rm --no-deps nginx nginx -t &&
+    rf_compose build ui &&
+    rf_compose up -d --no-deps --force-recreate --no-build --pull never ui nginx || return 1
+  echo "PostHog relay applied. UI and Nginx have been recreated."
+}
+
+posthog_ui_rebuild_needed() {
+  local container running_image image_ref local_image
+  container=$(rf_compose ps -q ui) || return 1
+  if [[ -z "$container" ]]; then
+    # A failed recreation may have removed the UI container. A running Nginx
+    # container still identifies this as an active installation.
+    [[ -n "$(rf_compose ps -q nginx)" ]]
+    return
+  fi
+
+  posthog_ui_source_transition_needed && return 0
+  running_image=$(docker inspect --type container --format '{{.Image}}' "$container") || return 0
+  image_ref=$(rf_compose config --format json | jq -er '.services.ui.image') || return 0
+  local_image=$(docker image inspect --format '{{.Id}}' "$image_ref") || return 0
+  [[ -z "$running_image" || -z "$local_image" || "$running_image" != "$local_image" ]]
+}
+
+if [[ "$REBUILD_UI" == "true" ]]; then
+  apply_posthog_ui_rebuild
+  rebuild_status=$?
+  [[ "$rebuild_status" == 2 ]] && exit 0
+  exit "$rebuild_status"
+fi
+
+# Offer the targeted rebuild when an active installation needs the relay
+# source or the running UI has not picked up the built image.
+if [[ "$PLAN_ONLY" == "false" && "$NON_INTERACTIVE" == "false" && "$ROTATE_JWT" == "false" ]] &&
+   (( ${#OVERRIDES[@]} == 0 )) &&
+   posthog_relay_enabled && posthog_ui_rebuild_needed; then
+  apply_posthog_ui_rebuild
+  rebuild_status=$?
+  [[ "$rebuild_status" == 2 ]] || exit "$rebuild_status"
 fi
 
 if [[ -n "${REPO:-}" && "$REPO" != "username/repo" && -n "${GITHUB_PAT:-}" ]]; then
@@ -1814,6 +1926,11 @@ Tip: Ctrl+click a URL in most terminal applications to open the link." "$SWAP_CP
     # Ask if analytics env variables should be set for PostHog, Google Analytics, or Mixpanel
     if [[ "$(get_input "❓ Update analytics variables? (y/n)" "n")" =~ ^[Yy]$ ]]; then
       PUBLIC_POSTHOG_KEY=$(get_input PUBLIC_POSTHOG_KEY "📊 Enter your PostHog key - https://posthog.com/:" "$PUBLIC_POSTHOG_KEY")
+      if [[ -n "$PUBLIC_POSTHOG_KEY" ]]; then
+        PUBLIC_POSTHOG_HOST=$(get_input PUBLIC_POSTHOG_HOST \
+          "🌐 Enter the PostHog Cloud ingestion host (US or EU):" \
+          "${PUBLIC_POSTHOG_HOST:-https://us.i.posthog.com}")
+      fi
       GA_TRACKING_ID=$(get_input GA_TRACKING_ID "Enter your Google Analytics Measurement ID - https://analytics.google.com/:" "$GA_TRACKING_ID")
       MIXPANEL_KEY=$(get_input MIXPANEL_KEY "📊 Enter your Mixpanel key - https://mixpanel.com/:" "$MIXPANEL_KEY")
     fi
@@ -1825,6 +1942,7 @@ Tip: Ctrl+click a URL in most terminal applications to open the link." "$SWAP_CP
   HOSTNAME_PARTS=${HOSTNAME_PARTS:-$HOSTNAME_PARTS}
   PROTOMAPS_API_KEY=${PROTOMAPS_API_KEY:-$PROTOMAPS_API_KEY}
   PUBLIC_POSTHOG_KEY=${PUBLIC_POSTHOG_KEY:-$PUBLIC_POSTHOG_KEY}
+  PUBLIC_POSTHOG_HOST=${PUBLIC_POSTHOG_HOST:-}
   GA_TRACKING_ID=${GA_TRACKING_ID:-$GA_TRACKING_ID}
   MIXPANEL_KEY=${MIXPANEL_KEY:-$MIXPANEL_KEY}
   SOCIAL_META=${SOCIAL_META:-$SOCIAL_META}
@@ -1838,7 +1956,6 @@ Tip: Ctrl+click a URL in most terminal applications to open the link." "$SWAP_CP
   VERSION=${VERSION:-$VERSION}
   HOST_ENV=${HOST_ENV:-$HOST_ENV}
   DOCKERFILE=${DOCKERFILE:-Dockerfile.dev}
-  PUBLIC_POSTHOG_HOST=${PUBLIC_POSTHOG_HOST:-$PUBLIC_POSTHOG_HOST}
   OTEL_OPTS=${OTEL_OPTS:-$OTEL_OPTS}
   OTEL_URI=${OTEL_URI:-$OTEL_URI}
   MONGO_URI=${MONGO_URI:-$MONGO_URI}
@@ -1928,7 +2045,7 @@ Tip: Ctrl+click a URL in most terminal applications to open the link." "$SWAP_CP
         else
           echo -e "${YELLOW}⚠️ UI build arguments changed. Rebuilding the UI locally and recreating the stack to apply runtime settings...${NC}"
           check_ui_build_memory || exit 1
-          rf_compose build ui
+          rf_compose build ui || exit 1
           rf_compose up -d --force-recreate
         fi
       else # No ARGs changed, just run 'docker compose up -d' to pick up any environment variable changes
@@ -1982,7 +2099,7 @@ Tip: Ctrl+click a URL in most terminal applications to open the link." "$SWAP_CP
           else
             echo -e "${BLUE}🔄 Building the UI locally to apply updated build arguments...${NC}"
             check_ui_build_memory || exit 1
-            rf_compose build ui
+            rf_compose build ui || exit 1
             rf_compose up -d --force-recreate
           fi
         fi
@@ -2010,7 +2127,7 @@ Tip: Ctrl+click a URL in most terminal applications to open the link." "$SWAP_CP
     fi
   else # update_env returned false - Ask to run update check anyway
     # Run validation to make sure default values aren't set
-    vars_to_validate=(TUNNEL_TOKEN DOMAIN AUTO_VALIDATE_EMAIL HOSTNAME_PARTS SEQUENCE_LIMIT SWAP_CP VIEWER_PAGE_SUBDOMAIN DOCKERFILE)
+    vars_to_validate=(TUNNEL_TOKEN DOMAIN AUTO_VALIDATE_EMAIL HOSTNAME_PARTS SEQUENCE_LIMIT SWAP_CP VIEWER_PAGE_SUBDOMAIN DOCKERFILE PUBLIC_POSTHOG_HOST)
     if validate_variables "${vars_to_validate[@]}"; then
       if [[ "$(get_input "❓ Check for container updates? (y/n)" "n")" =~ ^[Yy]$ ]]; then
         run_updates
@@ -2024,7 +2141,7 @@ Tip: Ctrl+click a URL in most terminal applications to open the link." "$SWAP_CP
 else # User chose not to update the .env file
   echo -e "${YELLOW}⚠️ No .env variables modified.${NC}"
   # Run validation to make sure default values aren't set
-  vars_to_validate=(TUNNEL_TOKEN DOMAIN AUTO_VALIDATE_EMAIL HOSTNAME_PARTS SEQUENCE_LIMIT SWAP_CP VIEWER_PAGE_SUBDOMAIN DOCKERFILE)
+  vars_to_validate=(TUNNEL_TOKEN DOMAIN AUTO_VALIDATE_EMAIL HOSTNAME_PARTS SEQUENCE_LIMIT SWAP_CP VIEWER_PAGE_SUBDOMAIN DOCKERFILE PUBLIC_POSTHOG_HOST)
   if validate_variables "${vars_to_validate[@]}"; then
     if [[ "$(get_input "❓ Check for container updates? (y/n)" "n")" =~ ^[Yy]$ ]]; then
       run_updates

@@ -1,3 +1,5 @@
+<!-- VERSION=2026.12.8.1 -->
+
 Below you will find a summary of each file that is in the `remotefalcon` directory.
 
 The [configure-rf](scripts.md#configure-rfsh) script will download these automatically if they do not exist.
@@ -98,7 +100,7 @@ The .env file can be edited manually with `nano remotefalcon/.env`.
 
     `PUBLIC_POSTHOG_KEY`
 
-    :   This is used for analytics. You can create a free account at [PostHog](https://posthog.com/)
+    :   Browser project token used for analytics. When this and `PUBLIC_POSTHOG_HOST` are configured, local UI builds use the bundled same-origin `/rf-relay` endpoint. On an existing installation, update the scripts and templates, then run `./configure-rf.sh` and approve the relay rebuild when prompted. Use `./configure-rf.sh --rebuild-ui` to select that action directly. You can create a free account at [PostHog](https://posthog.com/).
 
     `POSTHOG_CLI_API_KEY`
 
@@ -106,7 +108,9 @@ The .env file can be edited manually with `nano remotefalcon/.env`.
 
     `PUBLIC_POSTHOG_HOST`
 
-    :   This specifies the PostHog host to use from your Posthog [settings](https://us.posthog.com/settings/project) page.
+    :   PostHog Cloud ingestion host from the project settings page. Supported values are `https://us.i.posthog.com` and `https://eu.i.posthog.com` (the scheme may be omitted). The build helper keeps the UI on the same Remote Falcon platform commit, prepares a managed source copy with `api_host: '/rf-relay'`, and routes the relay to the selected region. A configured project key requires this setting.
+
+        If a build succeeds but UI fails to restart, the next run of `configure-rf.sh` offers the relay rebuild again when the running UI does not match the built image.
 
     `GA_TRACKING_ID`
 
@@ -210,4 +214,4 @@ The .env file can be edited manually with `nano remotefalcon/.env`.
 
 ## default.conf
 
-The [default.conf](https://github.com/Ne0n09/cloudflared-remotefalcon/blob/main/remotefalcon/default.conf) is used for [NGINX](containers.md#nginx) and defines its configuration.
+The [default.conf](https://github.com/Ne0n09/cloudflared-remotefalcon/blob/main/remotefalcon/default.conf) is used for [NGINX](containers.md#nginx) and defines its configuration. When PostHog is configured, `/rf-relay/static/` and `/rf-relay/array/` are relayed to the selected region's assets host; other `/rf-relay/` requests go to its ingestion host. The relay strips browser cookies, verifies upstream TLS, and forwards Cloudflare's `CF-Connecting-IP` value as `X-Forwarded-For` so PostHog can derive the visitor IP.

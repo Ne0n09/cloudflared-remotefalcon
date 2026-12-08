@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# SHARED_FUNCTIONS_VERSION=2026.12.4.1
+# SHARED_FUNCTIONS_VERSION=2026.12.8.1
 
 # ========== START Shared Config ==========
 # Configuration variables that are re-used across multiple scripts
@@ -20,6 +20,8 @@ RF_BACKEND_IMAGE_REPO="${RF_BACKEND_IMAGE_REPO:-$DEFAULT_RF_BACKEND_IMAGE_REPO}"
 RF_IMAGE_TAG_MODE="${RF_IMAGE_TAG_MODE:-app}"
 RF_BACKEND_SERVICES=(plugins-api control-panel viewer external-api)
 MONGO_NO_AVX_VERSION="4.4.29"
+POSTHOG_UI_SOURCE_ROOT="$WORKING_DIR/.posthog-ui-source"
+LEGACY_POSTHOG_UI_COMPOSE_CONTEXT='${UI_BUILD_CONTEXT:-./remote-falcon-platform/apps/ui}'
 
 # Used to store .env variables
 declare -gA existing_env_vars
@@ -83,16 +85,224 @@ parse_env() {
     export "$key"="$value" # Export the variable for auto-completion
   done < "$env_file"
 }
+# Return the configured UI build context without expanding Compose variables.
+get_ui_build_context() {
+  awk '
+    /^[[:space:]]{2}ui:/ { in_ui=1; next }
+    in_ui && /^[[:space:]]{2}[A-Za-z0-9_-]+:/ { exit }
+    in_ui && /^[[:space:]]+context:[[:space:]]*/ {
+      sub(/^[[:space:]]*context:[[:space:]]*/, "")
+      print
+      exit
+    }
+  ' "$COMPOSE_FILE"
+}
+
+set_ui_build_context() {
+  local context="$1" candidate
+  candidate=$(mktemp "${COMPOSE_FILE}.ui-context.XXXXXX") || return 1
+  if ! awk -v context="$context" '
+    /^[[:space:]]{2}ui:/ { in_ui=1; print; next }
+    in_ui && /^[[:space:]]{2}[A-Za-z0-9_-]+:/ { in_ui=0 }
+    in_ui && /^[[:space:]]+context:[[:space:]]*/ {
+      match($0, /^[[:space:]]*/)
+      print substr($0, RSTART, RLENGTH) "context: " context
+      in_ui=0
+      replaced=1
+      next
+    }
+    { print }
+    END { if (!replaced) exit 1 }
+  ' "$COMPOSE_FILE" > "$candidate"; then
+    rm -f -- "$candidate"
+    return 1
+  fi
+  mv -f -- "$candidate" "$COMPOSE_FILE"
+}
+
+posthog_relay_enabled() {
+  [[ -n "${PUBLIC_POSTHOG_KEY:-}" && -n "${PUBLIC_POSTHOG_HOST:-}" ]]
+}
+
+validate_posthog_relay_config() {
+  if [[ -n "${PUBLIC_POSTHOG_KEY:-}" && -z "${PUBLIC_POSTHOG_HOST:-}" ]]; then
+    echo -e "${RED}❌ PUBLIC_POSTHOG_HOST is required when PUBLIC_POSTHOG_KEY is configured.${NC}" >&2
+    return 1
+  fi
+
+  [[ -z "${PUBLIC_POSTHOG_KEY:-}" ]] && return 0
+  case "$PUBLIC_POSTHOG_HOST" in
+    https://us.i.posthog.com|us.i.posthog.com|https://eu.i.posthog.com|eu.i.posthog.com)
+      return 0
+      ;;
+    *)
+      echo -e "${RED}❌ PUBLIC_POSTHOG_HOST must be the US or EU PostHog Cloud ingestion host (for example, https://us.i.posthog.com).${NC}" >&2
+      return 1
+      ;;
+  esac
+}
+
+posthog_ui_source_transition_needed() {
+  local context source_key source_dir source_file metadata_ref=""
+  context=$(get_ui_build_context) || return 0
+
+  if ! posthog_relay_enabled; then
+    [[ "$context" == ./.posthog-ui-source/*/apps/ui ]]
+    return
+  fi
+
+  [[ "$context" == ./.posthog-ui-source/*/apps/ui ]] || return 0
+  source_key="${context#./.posthog-ui-source/}"
+  source_key="${source_key%/apps/ui}"
+  source_dir="$POSTHOG_UI_SOURCE_ROOT/$source_key"
+  source_file="$source_dir/apps/ui/src/utils/analytics/posthogOptions.js"
+  [[ -f "$source_dir/.platform-ref" ]] && metadata_ref=$(<"$source_dir/.platform-ref")
+  [[ -n "$metadata_ref" && -f "$source_file" ]] || return 0
+  grep -Fq "api_host: '/rf-relay'" "$source_file" || return 0
+  return 1
+}
+
+remove_managed_posthog_ui_path() {
+  local path="$1"
+  case "$path" in
+    "$POSTHOG_UI_SOURCE_ROOT"/*|"$WORKING_DIR"/.posthog-ui-source.*)
+      rm -rf -- "$path"
+      ;;
+    *)
+      echo "Refusing to remove unexpected PostHog UI path: $path" >&2
+      return 1
+      ;;
+  esac
+}
+
+prepare_posthog_ui_source() {
+  local context ref="" source_key source_dir compose_context metadata_ref=""
+  local source_file temp_dir archive
+
+  validate_posthog_relay_config || return 1
+  context=$(get_ui_build_context) || return 1
+
+  if ! posthog_relay_enabled; then
+    if [[ "$context" == ./.posthog-ui-source/*/apps/ui ]]; then
+      source_key="${context#./.posthog-ui-source/}"
+      source_key="${source_key%/apps/ui}"
+      [[ -f "$POSTHOG_UI_SOURCE_ROOT/$source_key/.platform-ref" ]] &&
+        metadata_ref=$(<"$POSTHOG_UI_SOURCE_ROOT/$source_key/.platform-ref")
+      [[ -n "$metadata_ref" ]] || {
+        echo "Cannot restore the upstream UI context: managed source metadata is missing." >&2
+        return 1
+      }
+      update_rf_build_context ui "$metadata_ref"
+    fi
+    return 0
+  fi
+
+  case "$context" in
+    "${REMOTE_FALCON_PLATFORM_GIT_URL}"\#*:"${REMOTE_FALCON_APPS_DIR}"/ui)
+      ref="${context#*#}"
+      ref="${ref%:"${REMOTE_FALCON_APPS_DIR}"/ui}"
+      ;;
+    ./.posthog-ui-source/*/apps/ui)
+      source_key="${context#./.posthog-ui-source/}"
+      source_key="${source_key%/apps/ui}"
+      if [[ -f "$POSTHOG_UI_SOURCE_ROOT/$source_key/.platform-ref" ]]; then
+        ref=$(<"$POSTHOG_UI_SOURCE_ROOT/$source_key/.platform-ref")
+      fi
+      ;;
+    ./remote-falcon-platform/apps/ui|"$LEGACY_POSTHOG_UI_COMPOSE_CONTEXT")
+      if [[ -d "$WORKING_DIR/remote-falcon-platform/.git" ]]; then
+        ref=$(git -C "$WORKING_DIR/remote-falcon-platform" rev-parse HEAD 2>/dev/null || true)
+      fi
+      ;;
+    *)
+      echo "Cannot enable the managed PostHog relay for unsupported UI context: $context" >&2
+      return 1
+      ;;
+  esac
+  [[ -n "$ref" && "$ref" =~ ^[A-Za-z0-9._/-]+$ && "$ref" != *..* ]] || {
+    echo "Invalid Remote Falcon UI ref: $ref" >&2
+    return 1
+  }
+
+  source_key="${ref//\//_}"
+  source_dir="$POSTHOG_UI_SOURCE_ROOT/$source_key"
+  compose_context="./.posthog-ui-source/$source_key/apps/ui"
+  source_file="$source_dir/apps/ui/src/utils/analytics/posthogOptions.js"
+  if [[ -f "$source_dir/.platform-ref" && "$(<"$source_dir/.platform-ref")" == "$ref" && -f "$source_file" ]] &&
+     grep -Fq "api_host: '/rf-relay'" "$source_file"; then
+    set_ui_build_context "$compose_context"
+    return
+  fi
+
+  temp_dir=$(mktemp -d "$WORKING_DIR/.posthog-ui-source.XXXXXX") || return 1
+  archive="$temp_dir/platform.tar.gz"
+  echo -e "${BLUE}⬇️ Preparing Remote Falcon UI source $ref for the PostHog relay...${NC}"
+  if ! curl -fsSL --retry 3 \
+      "https://github.com/${REMOTE_FALCON_PLATFORM_REPO}/archive/${ref}.tar.gz" \
+      -o "$archive" ||
+     ! mkdir "$temp_dir/source" ||
+     ! tar -xzf "$archive" -C "$temp_dir/source" --strip-components=1; then
+    remove_managed_posthog_ui_path "$temp_dir"
+    return 1
+  fi
+  rm -f -- "$archive"
+
+  source_file="$temp_dir/source/apps/ui/src/utils/analytics/posthogOptions.js"
+  if [[ ! -f "$source_file" ]] ||
+     [[ $(grep -Fc "api_host: 'https://remotefalcon.com/rf-relay'" "$source_file") -ne 1 ]]; then
+    echo "Upstream posthogOptions.js no longer has the expected relay setting; refusing an unsafe source rewrite." >&2
+    remove_managed_posthog_ui_path "$temp_dir"
+    return 1
+  fi
+  sed -i "s#api_host: 'https://remotefalcon.com/rf-relay'#api_host: '/rf-relay'#" "$source_file"
+  printf '%s\n' "$ref" > "$temp_dir/source/.platform-ref"
+
+  mkdir -p -- "$POSTHOG_UI_SOURCE_ROOT"
+  if [[ -e "$source_dir" ]]; then
+    remove_managed_posthog_ui_path "$source_dir" || {
+      remove_managed_posthog_ui_path "$temp_dir"
+      return 1
+    }
+  fi
+  if ! mv -- "$temp_dir/source" "$source_dir"; then
+    remove_managed_posthog_ui_path "$temp_dir"
+    return 1
+  fi
+  rmdir -- "$temp_dir"
+  set_ui_build_context "$compose_context"
+}
+
 # ====== Print the Parsed Env Variables ======
 # parse_env preserves raw templates for editing. Let Compose resolve those
 # templates from the file rather than overriding them with exported raw values.
 rf_compose() {
-  local key
+  local key arg status original_compose="" prepare_ui=false saw_build=false
   local -a command=(env)
+  for arg in "$@"; do
+    [[ "$arg" == "build" ]] && saw_build=true
+    [[ "$saw_build" == true && "$arg" == "ui" ]] && prepare_ui=true
+  done
+  if [[ "$prepare_ui" == true ]]; then
+    original_compose=$(mktemp "${COMPOSE_FILE}.before-ui-build.XXXXXX") || return 1
+    cp -- "$COMPOSE_FILE" "$original_compose" || { rm -f -- "$original_compose"; return 1; }
+    if ! prepare_posthog_ui_source; then
+      cp -- "$original_compose" "$COMPOSE_FILE"
+      rm -f -- "$original_compose"
+      return 1
+    fi
+  fi
   for key in "${original_keys[@]}"; do
     [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && command+=(-u "$key")
   done
   "${command[@]}" docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
+  status=$?
+  if [[ "$prepare_ui" == true ]]; then
+    if (( status != 0 )); then
+      cp -- "$original_compose" "$COMPOSE_FILE"
+    fi
+    rm -f -- "$original_compose"
+  fi
+  return "$status"
 }
 
 display_env_value() {

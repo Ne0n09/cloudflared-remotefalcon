@@ -1,5 +1,11 @@
 # Release Notes
 
+## 2026.12.8.1
+
+- Configure a PostHog project token and US or EU ingestion host to send viewer analytics through your own Remote Falcon domain. The setup script rebuilds the UI for the relay, and Nginx forwards the visitor IP supplied by Cloudflare Tunnel.
+- Existing installations with PostHog configured can approve a targeted UI rebuild from `configure-rf.sh`. It offers the rebuild again if the running UI is still on the previous image. Use `--rebuild-ui` to select it directly. The rebuild restarts UI and Nginx.
+- Script updates keep pinned Remote Falcon build revisions so rebuilding the UI for PostHog stays aligned with the installed release.
+
 ## 2026.12.4.1
 
 - Health checks now load the Remote Falcon `.env` explicitly when checking which containers are running, including when launched from another directory.
